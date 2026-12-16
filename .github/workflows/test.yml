@@ -13,3 +13,11 @@ jobs:
           java-version: '17'
           cache: maven
       - run: mvn -B verify
+      - name: Race submissions and decisions against the packaged API
+        run: |
+          java -jar target/claims-0.1.0.jar &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          curl --silent --show-error --retry 20 --retry-delay 1 --retry-connrefused \
+            -o /dev/null http://127.0.0.1:8080/
+          python3 scripts/demo.py
