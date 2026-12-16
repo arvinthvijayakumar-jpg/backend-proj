@@ -11,15 +11,18 @@ import org.springframework.test.web.servlet.ResultActions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest(properties = {"spring.datasource.url=jdbc:sqlite::memory:",
-        "spring.datasource.hikari.maximum-pool-size=1"})
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+
+@SpringBootTest(properties = {"claims.events.enabled=false", "JWT_SECRET=0123456789abcdef0123456789abcdef",
+        "SUBMIT_PASSWORD=test-s", "REVIEW_PASSWORD=test-r", "AUDIT_PASSWORD=test-a"})
 @AutoConfigureMockMvc
 class ClaimControllerTest {
     @Autowired MockMvc mvc;
     private final UUID key = UUID.randomUUID();
 
     private ResultActions submit(String amount) throws Exception {
-        return mvc.perform(post("/claims").header("Idempotency-Key", key.toString())
+        return mvc.perform(post("/claims").with(jwt().authorities(new SimpleGrantedAuthority("SCOPE_submit"))).header("Idempotency-Key", key.toString())
                 .contentType("application/json")
                 .content("""
                         {"policyId":"P1","amountPaise":%s}
@@ -48,28 +51,41 @@ class ClaimControllerTest {
                 .andExpect(jsonPath("$.status").value("PENDING"))
                 .andReturn().getResponse().getHeader("Location");
         String decision = path + "/decision";
-        mvc.perform(put(decision).contentType("application/json")
+        mvc.perform(put(decision).with(jwt().authorities(new SimpleGrantedAuthority("SCOPE_review"))).contentType("application/json")
                 .content("""
                         {"outcome":"REJECTED","reason":" "}
                         """)).andExpect(status().isBadRequest());
         for (int attempt = 0; attempt < 2; attempt++) {
-            mvc.perform(put(decision).contentType("application/json")
+            mvc.perform(put(decision).with(jwt().authorities(new SimpleGrantedAuthority("SCOPE_review"))).contentType("application/json")
                     .content("""
                             {"outcome":"APPROVED","reason":"Coverage verified"}
                             """)).andExpect(status().isOk())
                     .andExpect(jsonPath("$.decidedAt").isNotEmpty());
         }
-        mvc.perform(put(decision).contentType("application/json")
+        mvc.perform(put(decision).with(jwt().authorities(new SimpleGrantedAuthority("SCOPE_review"))).contentType("application/json")
                 .content("""
                         {"outcome":"REJECTED","reason":"Duplicate"}
                         """)).andExpect(status().isConflict());
-        mvc.perform(get(path)).andExpect(status().isOk())
+        mvc.perform(get(path).with(jwt().authorities(new SimpleGrantedAuthority("SCOPE_submit")))).andExpect(status().isOk())
                 .andExpect(jsonPath("$.reason").value("Coverage verified"));
         submit("500").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("APPROVED"));
     }
 
     @Test
     void unknownClaimReturnsNotFound() throws Exception {
-        mvc.perform(get("/claims/{id}", UUID.randomUUID())).andExpect(status().isNotFound());
+        mvc.perform(get("/claims/{id}", UUID.randomUUID()).with(jwt().authorities(new SimpleGrantedAuthority("SCOPE_submit")))).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void enforcesOwnershipAndStaffPermissions() throws Exception {
+        String path = submit("150").andReturn().getResponse().getHeader("Location");
+        mvc.perform(get(path)).andExpect(status().isUnauthorized());
+        var other = jwt().jwt(j -> j.subject("other")).authorities(new SimpleGrantedAuthority("SCOPE_submit"));
+        mvc.perform(get(path).with(other)).andExpect(status().isNotFound());
+        mvc.perform(get("/reports/summary").with(other)).andExpect(status().isForbidden());
+        mvc.perform(put(path + "/decision").with(other)).andExpect(status().isForbidden());
+        submit("150").andExpect(status().isOk());
+        mvc.perform(get(path + "/history").with(jwt().authorities(new SimpleGrantedAuthority("SCOPE_audit"))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1));
     }
 }

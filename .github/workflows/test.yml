@@ -5,6 +5,19 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: claims_test
+          POSTGRES_USER: claims
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U claims -d claims_test"
+          --health-interval 5s --health-timeout 5s --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -12,12 +25,18 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: maven
-      - run: mvn -B verify
-      - name: Race submissions and decisions against the packaged API
+      - name: Run Spring integration tests on isolated PostgreSQL
+        env:
+          DB_PASSWORD: ci-only
+          SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/claims_test
+        run: mvn -B verify
+      - run: python3 scripts/setup.py
+      - run: docker compose up -d --build
+      - name: Exercise real tokens, concurrency, audit and Kafka
         run: |
-          java -jar target/claims-0.1.0.jar &
-          server=$!
-          trap 'kill "$server" || true' EXIT
-          curl --silent --show-error --retry 20 --retry-delay 1 --retry-connrefused \
-            -o /dev/null http://127.0.0.1:8080/
+          curl -fsS --retry 30 --retry-delay 3 --retry-all-errors -o /dev/null http://127.0.0.1:8080/v3/api-docs
           python3 scripts/demo.py
+      - if: failure() && hashFiles('.env') != ''
+        run: docker compose logs --tail 100 api kafka
+      - if: always() && hashFiles('.env') != ''
+        run: docker compose down -v
